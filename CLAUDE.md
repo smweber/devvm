@@ -618,7 +618,11 @@ contrib/macos/      Swift menu bar app: a thin shell over the CLI (floating drop
   VM/disk, or the server) with devvm's `devvm=true` label; `delete` destroys
   it. **`setup`** (was `bootstrap`) shapes a box devvm made and is the single
   place devvm touches its contents, in a fixed order: ensure user → prereqs
-  (incl. tmux, gh, mosh-server) → agent + shim + profile.d → **keys →
+  (incl. tmux, gh, mosh-server; the host's locales; on smol the host's
+  timezone, `bootstrap.HostTimezone`: TZ, else `/etc/localtime`'s link,
+  written to the guest's `/etc/localtime` + `/etc/timezone`, a warning at
+  worst; a hub VM gets its hub's, a provider server keeps its image's) →
+  agent + shim + profile.d → **keys →
   harden** (a provider server) → **share auth** → **rex** → **`hook`** → repos. The
   security steps sit before user code and the network, so a failed hook or
   clone never leaves a billing server open. **Share auth**

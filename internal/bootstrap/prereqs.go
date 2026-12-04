@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -63,8 +64,8 @@ if ! command -v gh >/dev/null 2>&1; then
 fi
 `
 
-// genLocales generates the locales named after the script's first argument
-// ("${@:2}": the host's own, HostLocales). ssh sends LANG and LC_* to the
+// genLocales generates the locales named after the script's first two
+// arguments ("${@:3}": the host's own, HostLocales). ssh sends LANG and LC_* to the
 // box (SendEnv in the stock ssh_config, AcceptEnv in Ubuntu's sshd), and a
 // cloud image has only C.UTF-8 and en_US.UTF-8, so a host in en_CA.UTF-8 got
 // "setlocale: LC_ALL: cannot change locale" from every bash and perl there.
@@ -99,8 +100,65 @@ gen_locales() {
     done
     [ -z "$gen" ] || env LC_ALL=C locale-gen
 }
-gen_locales "${@:2}" || echo "devvm: could not generate this host's locale(s): ${*:2}" >&2
+gen_locales "${@:3}" || echo "devvm: could not generate this host's locale(s): ${*:3}" >&2
 `
+
+// setTimezone gives a smol VM this host's timezone ($2, HostTimezone; empty
+// when the host's could not be named, and then nothing is touched). The
+// base image is in UTC and has no tzdata, and nothing else sets a zone, so
+// `date`, git and every prompt in the box were hours off the laptop beside
+// it. smol only: a provider server keeps the zone its image came with.
+// Both /etc/localtime and Debian's /etc/timezone are written, since a
+// tzdata upgrade restores the link from whichever it reads. It runs after
+// the package install, so a tzdata that came in as a dependency (configured
+// noninteractively, as UTC) is already there to overrule. A failure is one
+// warning, never a failed setup. A program already running keeps the old
+// zone until it restarts.
+const setTimezone = `
+set_timezone() {
+    tz="$1"
+    [ -n "$tz" ] || return 0
+    [ -e "/usr/share/zoneinfo/$tz" ] || \
+        DEBIAN_FRONTEND=noninteractive ` + aptGet + ` install -y tzdata || return 1
+    [ -e "/usr/share/zoneinfo/$tz" ] || { echo "devvm: this image has no timezone $tz; leaving the clock's zone alone" >&2; return 0; }
+    ln -sfn "/usr/share/zoneinfo/$tz" /etc/localtime || return 1
+    printf '%s\n' "$tz" >/etc/timezone
+}
+set_timezone "$2" || echo "devvm: could not set this host's timezone: $2" >&2
+`
+
+// zoneRe is a timezone name HostTimezone passes on: an IANA name
+// (America/Toronto, Etc/GMT+5, UTC), which is also a relative path under
+// the guest's /usr/share/zoneinfo, so no dot and no leading slash.
+var zoneRe = regexp.MustCompile(`^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$`)
+
+// HostTimezone is this host's timezone as an IANA name, or "" when it has
+// none devvm can name (the guest then keeps its own). TZ wins when it is a
+// name (a POSIX rule like PST8PDT,M3.2.0 is not one the guest can link);
+// then where /etc/localtime points, the part after "zoneinfo/" (Linux:
+// /usr/share/zoneinfo/…, macOS: /var/db/timezone/zoneinfo/…); then
+// Debian's /etc/timezone, for a host whose localtime is a copy. Go's own
+// time.Local only ever says "Local".
+func HostTimezone() string {
+	return hostTimezone(os.Getenv("TZ"), "/etc/localtime", "/etc/timezone")
+}
+
+func hostTimezone(tzEnv, localtime, tzFile string) string {
+	if tz := strings.TrimPrefix(tzEnv, ":"); zoneRe.MatchString(tz) {
+		return tz
+	}
+	if target, err := filepath.EvalSymlinks(localtime); err == nil {
+		if _, tz, ok := strings.Cut(filepath.ToSlash(target), "/zoneinfo/"); ok && zoneRe.MatchString(tz) {
+			return tz
+		}
+	}
+	if b, err := os.ReadFile(tzFile); err == nil {
+		if tz := strings.TrimSpace(string(b)); zoneRe.MatchString(tz) {
+			return tz
+		}
+	}
+	return ""
+}
 
 // localeRe is a locale name HostLocales passes on: language_TERRITORY in
 // UTF-8, nothing else (C, POSIX and C.UTF-8 need no generating, and the
@@ -128,9 +186,9 @@ func HostLocales(environ []string) []string {
 	return out
 }
 
-// smolPrereqs installs devvm's packages, writes hostname/hosts, and the
-// gai.conf IPv4-precedence fix. Runs as root in the guest ($1 is the
-// machine name), after EnsureUser. Ports smol_prepare_guest.
+// smolPrereqs installs devvm's packages, sets the host's timezone, writes
+// hostname/hosts, and the gai.conf IPv4-precedence fix. Runs as root in the
+// guest ($1 is the machine name, $2 the timezone), after EnsureUser. Ports smol_prepare_guest.
 const smolPrereqs = `
 set -e
 ` + aptUpdateFn + `
@@ -138,6 +196,7 @@ apt_update
 ` + genLocales + `
 DEBIAN_FRONTEND=noninteractive ` + aptGet + ` install -y ` + devvmPackages + `
 ` + installGH + `
+` + setTimezone + `
 printf '%s\n' "$1" >/etc/hostname
 sed -i '/^127\.0\.1\.1[[:space:]]/d' /etc/hosts
 grep -qE "[[:space:]]$1([[:space:]]|\$)" /etc/hosts || printf '127.0.1.1 %s\n' "$1" >>/etc/hosts
@@ -212,7 +271,8 @@ func SwitchUser(sshHost, user string) string {
 
 // remotePrereqs is the install path for a provider server devvm made (the
 // user + sudo exist: pre-existing, or created by EnsureUser on a root-only
-// box). Ports ssh_prepare_guest.
+// box). Ports ssh_prepare_guest. It takes smolPrereqs' arguments and
+// ignores $2: a server keeps its image's timezone.
 const remotePrereqs = `
 set -e
 ` + aptUpdateFn + `
@@ -228,6 +288,10 @@ func Prereqs(ctx context.Context, b backend.Backend, m *config.Machine) error {
 	if !m.IsRemote() {
 		script = smolPrereqs
 	}
-	argv := append([]string{"bash", "-c", script, "_", m.Name}, HostLocales(os.Environ())...)
+	tz := ""
+	if !m.IsRemote() {
+		tz = HostTimezone()
+	}
+	argv := append([]string{"bash", "-c", script, "_", m.Name, tz}, HostLocales(os.Environ())...)
 	return b.Run(ctx, backend.ExecOpts{User: "root", Stream: true}, argv...)
 }

@@ -39,7 +39,7 @@ func TestPrereqScriptsParse(t *testing.T) {
 func TestPrereqLocalesBeforeInstall(t *testing.T) {
 	for name, script := range map[string]string{"smol": smolPrereqs, "remote": remotePrereqs} {
 		update := strings.Index(script, "\napt_update\n")
-		gen := strings.Index(script, "\ngen_locales \"${@:2}\"")
+		gen := strings.Index(script, "\ngen_locales \"${@:3}\"")
 		install := strings.Index(script, "install -y "+devvmPackages)
 		if update < 0 || gen < 0 || install < 0 || !(update < gen && gen < install) {
 			t.Errorf("%s prereqs: apt_update at %d, gen_locales at %d, install at %d; want them in that order", name, update, gen, install)
