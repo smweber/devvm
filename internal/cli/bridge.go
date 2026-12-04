@@ -429,8 +429,8 @@ func (a *App) pushSaved(m *config.Machine) {
 			return
 		}
 		for _, mapping := range saved {
-			if pref, guest, err := parseMapping(mapping); err == nil {
-				_, _, _, _ = cl.Add(pref, guest)
+			if pref, guest, exact, err := parseSaved(mapping); err == nil {
+				_, _, _, _ = cl.Add(pref, guest, exact)
 			}
 		}
 	}()

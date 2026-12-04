@@ -12,10 +12,11 @@ import (
 // Saved forwards are host state, not config (config.md §5): which host port
 // a guest port lands on depends on what else is bound on *this* host, so the
 // list lives in <State>/ports/NAME, one mapping per line in the syntax
-// `ports add` takes (`GUEST` or `HOST:GUEST`). A hub machine's file is named
-// by its runtime form HUB@NAME, like its run files, since HUB/NAME would name
-// a directory. Blank lines and `#` comments are skipped on read, so the file
-// stays hand-editable.
+// `ports add` takes (`GUEST` or `HOST:GUEST`), followed by the word `exact`
+// for a `ports add --exact` (its host port never bumps). A hub machine's
+// file is named by its runtime form HUB@NAME, like its run files, since
+// HUB/NAME would name a directory. Blank lines and `#` comments are skipped
+// on read, so the file stays hand-editable.
 //
 // Only the CLI reads these files (`start`, `ports up` and a connecting
 // `attach`/`shell` push one Add per line);
@@ -60,6 +61,31 @@ func LoadPorts(p Paths, name string) ([]string, error) {
 	return parsePorts(string(data)), nil
 }
 
+// PortExact is the word after a saved mapping that makes it exact.
+const PortExact = "exact"
+
+// SplitSavedPort splits a saved line into its mapping and whether it is
+// exact. Any other word after the mapping is an error, reported where the
+// line is used, as a bad mapping is: the file is read verbatim.
+func SplitSavedPort(line string) (mapping string, exact bool, err error) {
+	f := strings.Fields(line)
+	switch {
+	case len(f) == 1:
+		return f[0], false, nil
+	case len(f) == 2 && f[1] == PortExact:
+		return f[0], true, nil
+	}
+	return "", false, fmt.Errorf("'%s' must be GUEST or HOST:GUEST, optionally followed by '%s'", line, PortExact)
+}
+
+// SavedPortLine is the line SplitSavedPort reads back.
+func SavedPortLine(mapping string, exact bool) string {
+	if exact {
+		return mapping + " " + PortExact
+	}
+	return mapping
+}
+
 func parsePorts(s string) []string {
 	var ports []string
 	for _, line := range strings.Split(s, "\n") {
@@ -88,7 +114,7 @@ func SavePorts(p Paths, name string, ports []string) error {
 		return err
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "# devvm saved forwards for %s on this host: GUEST or HOST:GUEST per line\n", name)
+	fmt.Fprintf(&b, "# devvm saved forwards for %s on this host: GUEST or HOST:GUEST [exact] per line\n", name)
 	for _, port := range ports {
 		b.WriteString(port + "\n")
 	}

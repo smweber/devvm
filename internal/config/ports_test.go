@@ -62,6 +62,42 @@ func TestPortsFileRoundTrip(t *testing.T) {
 	}
 }
 
+// An exact line round-trips verbatim and splits back into its mapping; a
+// hand-edited tab or extra spaces read the same, any other word is an error.
+func TestPortsExactLine(t *testing.T) {
+	p := testPaths(t)
+	line := SavedPortLine("17297:7297", true)
+	if line != "17297:7297 exact" || SavedPortLine("3000", false) != "3000" {
+		t.Fatalf("SavedPortLine = %q", line)
+	}
+	if err := SavePorts(p, "web", []string{"3000", line}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadPorts(p, "web")
+	if err != nil || !slices.Equal(got, []string{"3000", "17297:7297 exact"}) {
+		t.Fatalf("LoadPorts = %v %v", got, err)
+	}
+	for in, want := range map[string]struct {
+		mapping string
+		exact   bool
+	}{
+		"3000":              {"3000", false},
+		"17297:7297 exact":  {"17297:7297", true},
+		"17297:7297\texact": {"17297:7297", true},
+		"1455  exact":       {"1455", true},
+	} {
+		m, exact, err := SplitSavedPort(in)
+		if err != nil || m != want.mapping || exact != want.exact {
+			t.Errorf("SplitSavedPort(%q) = %q %v %v, want %q %v", in, m, exact, err, want.mapping, want.exact)
+		}
+	}
+	for _, bad := range []string{"3000 exactly", "3000 exact exact", "3000 bogus", "exact 3000"} {
+		if _, _, err := SplitSavedPort(bad); err == nil {
+			t.Errorf("SplitSavedPort(%q) took it", bad)
+		}
+	}
+}
+
 // A hub machine's file uses the runtime form, like its run files.
 func TestPortsHubName(t *testing.T) {
 	p := testPaths(t)

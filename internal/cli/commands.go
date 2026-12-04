@@ -150,12 +150,14 @@ func (a *App) execCmd() *cobra.Command {
 func (a *App) portsCmd() *cobra.Command {
 	c := &cobra.Command{Use: "ports", Short: "Manage a machine's port forwards"}
 
+	var exact bool
 	add := &cobra.Command{
 		Use:   "add NAME HOST:GUEST",
 		Short: "Save a forward host HOST -> guest GUEST and bring it up (auto-bumps on conflict)",
 		Args:  cobra.ExactArgs(2),
-		RunE:  func(cmd *cobra.Command, args []string) error { return a.runPort(args[0], args[1]) },
+		RunE:  func(cmd *cobra.Command, args []string) error { return a.runPort(args[0], args[1], exact) },
 	}
+	add.Flags().BoolVar(&exact, "exact", false, "never bump: a taken HOST port leaves the forward pending until it frees")
 	rm := &cobra.Command{
 		Use:   "rm NAME HOST:GUEST",
 		Short: "Remove a configured forward + tear it down",

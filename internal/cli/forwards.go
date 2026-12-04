@@ -30,19 +30,34 @@ func parseMapping(mapping string) (pref, guest int, err error) {
 	return pref, guest, nil
 }
 
-// findMappingIn returns the saved mapping equivalent to (pref, guest), so
-// "8080" and "8080:8080" name the same forward.
+// parseSaved parses a saved line: its mapping's ports and whether it is
+// exact (`HOST:GUEST exact`, config.SplitSavedPort).
+func parseSaved(line string) (pref, guest int, exact bool, err error) {
+	mapping, exact, err := config.SplitSavedPort(line)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	pref, guest, err = parseMapping(mapping)
+	return pref, guest, exact, err
+}
+
+// findMappingIn returns the saved line equivalent to (pref, guest), so
+// "8080", "8080:8080" and "8080:8080 exact" name the same forward.
 func findMappingIn(ports []string, pref, guest int) (string, bool) {
 	for _, p := range ports {
-		if h, g, err := parseMapping(p); err == nil && h == pref && g == guest {
+		if h, g, _, err := parseSaved(p); err == nil && h == pref && g == guest {
 			return p, true
 		}
 	}
 	return "", false
 }
 
-func (a *App) reportForward(name string, host, guest, pref int, bumped, pending bool) {
+// reportForward says what an Add did. busy: an exact forward's port is
+// taken, so it stays pending there (session.ErrPortBusy).
+func (a *App) reportForward(name string, host, guest, pref int, bumped, pending, busy bool) {
 	switch {
+	case busy:
+		fmt.Fprintf(a.Stdout, "devvm: forward localhost:%d -> %s:%d pending (localhost:%d is in use; exact, so it comes up there once the port frees)\n", host, name, guest, host)
 	case pending:
 		fmt.Fprintf(a.Stdout, "devvm: forward localhost:%d -> %s:%d pending (daemon is reconnecting; it comes up when the link is back)\n", host, name, guest)
 	case bumped:
@@ -65,29 +80,33 @@ func sinceHuman(t time.Time) string {
 	}
 }
 
-func (a *App) runPort(name, mapping string) error {
+func (a *App) runPort(name, mapping string, exact bool) error {
 	defer config.TouchChanged(a.Paths) // wake `status --watch`: the ports file or a live forward changed
 	m, b, err := a.resolveForwards(name)
 	if err != nil {
 		return err
 	}
-	return a.addPort(m, b, mapping)
+	return a.addPort(m, b, mapping, exact)
 }
 
 // addPort saves a mapping to this host's ports file and, if the VM is
 // running, brings the forward up. Saving comes first: adding a port must
 // work on a stopped box too; only the live bind needs the VM running.
-// `ports add` is the one way to save a forward.
-func (a *App) addPort(m *config.Machine, b backend.Backend, mapping string) error {
+// `ports add` is the one way to save a forward. Re-adding a saved mapping
+// with or without --exact rewrites its line in place, never a second one.
+func (a *App) addPort(m *config.Machine, b backend.Backend, mapping string, exact bool) error {
 	pref, guest, err := parseMapping(mapping)
 	if err != nil {
 		return err
 	}
 	if err := a.editPorts(m, func(ports []string) []string {
-		if _, ok := findMappingIn(ports, pref, guest); ok {
+		if found, ok := findMappingIn(ports, pref, guest); ok {
+			if _, _, wasExact, _ := parseSaved(found); wasExact != exact {
+				ports[slices.Index(ports, found)] = config.SavedPortLine(mapping, exact)
+			}
 			return ports
 		}
-		return append(ports, mapping)
+		return append(ports, config.SavedPortLine(mapping, exact))
 	}); err != nil {
 		return err
 	}
@@ -105,11 +124,12 @@ func (a *App) addPort(m *config.Machine, b backend.Backend, mapping string) erro
 		}
 		return err
 	}
-	host, bumped, pending, err := cl.Add(pref, guest)
-	if err != nil {
+	host, bumped, pending, err := cl.Add(pref, guest, exact)
+	busy := errors.Is(err, session.ErrPortBusy)
+	if err != nil && !busy {
 		return err
 	}
-	a.reportForward(m.Name, host, guest, pref, bumped, pending)
+	a.reportForward(m.Name, host, guest, pref, bumped, pending, busy)
 	return nil
 }
 
@@ -311,7 +331,7 @@ func (a *App) runPortsList(name string) error {
 // a flat table of every machine's configured mappings and whether each is live,
 // so a box with many forwards is scannable in one place instead of via status.
 func (a *App) runPortsListAll() error {
-	fmt.Fprintf(a.Stdout, "%-16s %-14s %-6s %-16s %-12s %s\n", "MACHINE", "MAPPING", "GUEST", "HOST", "STATE", "OWNER")
+	fmt.Fprintf(a.Stdout, "%-16s %-17s %-6s %-16s %-12s %s\n", "MACHINE", "MAPPING", "GUEST", "HOST", "STATE", "OWNER")
 	any := false
 	for _, name := range a.listMachines() {
 		if _, _, onHub, _ := config.SplitHubName(name); onHub {
@@ -332,14 +352,13 @@ func (a *App) runPortsListAll() error {
 		}
 		for _, p := range saved {
 			any = true
-			_, guestStr := config.SplitPort(p)
-			guest, _ := strconv.Atoi(guestStr)
+			_, guest, _, _ := parseSaved(p)
 			host, state, own := "—", "down", "—"
 			if f, ok := live[guest]; ok {
 				host, state, own = fmt.Sprintf("localhost:%d", f.Host), forwardState(f), ownerLabel(f)
 				delete(live, guest) // consumed; leftover live entries are ephemeral
 			}
-			fmt.Fprintf(a.Stdout, "%-16s %-14s %-6d %-16s %-12s %s\n", name, p, guest, host, state, own)
+			fmt.Fprintf(a.Stdout, "%-16s %-17s %-6d %-16s %-12s %s\n", name, p, guest, host, state, own)
 		}
 		// Live forwards with no matching configured mapping: a session's, or
 		// a bridge callback's (ttl).
@@ -351,7 +370,7 @@ func (a *App) runPortsListAll() error {
 		for _, guest := range ephemeral {
 			any = true
 			f := live[guest]
-			fmt.Fprintf(a.Stdout, "%-16s %-14s %-6d %-16s %-12s %s\n",
+			fmt.Fprintf(a.Stdout, "%-16s %-17s %-6d %-16s %-12s %s\n",
 				name, "(ephemeral)", guest, fmt.Sprintf("localhost:%d", f.Host), forwardState(f), ownerLabel(f))
 		}
 	}
@@ -435,17 +454,18 @@ func (a *App) tunnelUpWait(name string, wait time.Duration) error {
 		return err
 	}
 	for _, mapping := range saved {
-		pref, guest, perr := parseMapping(mapping)
+		pref, guest, exact, perr := parseSaved(mapping)
 		if perr != nil {
 			fmt.Fprintf(a.Stderr, "devvm: skipping %q: %v\n", mapping, perr)
 			continue
 		}
-		host, bumped, pending, aerr := cl.Add(pref, guest)
-		if aerr != nil {
+		host, bumped, pending, aerr := cl.Add(pref, guest, exact)
+		busy := errors.Is(aerr, session.ErrPortBusy)
+		if aerr != nil && !busy {
 			fmt.Fprintf(a.Stderr, "devvm: %v\n", aerr)
 			continue
 		}
-		a.reportForward(name, host, guest, pref, bumped, pending)
+		a.reportForward(name, host, guest, pref, bumped, pending, busy)
 	}
 	// Always kick. A daemon mid-backoff (the VM was just started, the link
 	// is back) should not make `start`/`ports up` wait up to 30s for

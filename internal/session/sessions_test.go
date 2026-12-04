@@ -171,7 +171,7 @@ func TestDownWithSessionLeavesDaemon(t *testing.T) {
 	done := runLoop(d)
 	s := testSession(t, dir, SessionOptions{})
 	p1, p2 := freePort(t), freePort(t)
-	if _, _, _, err := (&Client{paths: dir, name: "t"}).Add(p1, g1); err != nil {
+	if _, _, _, err := (&Client{paths: dir, name: "t"}).Add(p1, g1, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := sessAdd(s, p2, g2); err != nil {

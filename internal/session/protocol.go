@@ -31,6 +31,11 @@ type Request struct {
 	Op    string `json:"op,omitempty"`    // add | remove | list | ping | kick | stop | down | session | subscribe | unsubscribe
 	Host  int    `json:"host,omitempty"`  // preferred host port (add)
 	Guest int    `json:"guest,omitempty"` // guest port (add/remove)
+	// Exact (one-shot add): the host port may never bump, a saved `ports
+	// add --exact` line. Taken, the forward stays pending and the reply
+	// says Busy. A session's add ignores it, and a relay never sends it:
+	// on a hub machine only the laptop's port is exact (hub.md §8).
+	Exact bool `json:"exact,omitempty"`
 	// Owner (one-shot remove): which owner to drop, OwnerConf (the default)
 	// or OwnerTTL. A connection owner is dropped only by its own session.
 	Owner string `json:"owner,omitempty"`
@@ -115,6 +120,7 @@ type Response struct {
 	Host     int       `json:"host,omitempty"`     // actual host port after any bump (add)
 	Bumped   bool      `json:"bumped,omitempty"`   // preferred port was taken
 	Pending  bool      `json:"pending,omitempty"`  // recorded during an outage, not yet bound (add)
+	Busy     bool      `json:"busy,omitempty"`     // with Pending: an exact add's host port is taken (add)
 	State    string    `json:"state,omitempty"`    // StateUp | StateReconnecting (list/ping/session)
 	Since    time.Time `json:"since,omitempty"`    // when State began (list/ping)
 	Version  string    `json:"version,omitempty"`  // build the daemon runs (list/ping/session)

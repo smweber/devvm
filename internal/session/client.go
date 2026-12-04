@@ -219,16 +219,25 @@ func (c *Client) request(req Request) (Response, error) {
 	return resp, nil
 }
 
-// Add brings up a forward, returning the actual host port (after any bump).
-// pending reports that the daemon is reconnecting and has only recorded the
-// forward; it comes up, at host if still free, once the transport is back.
-func (c *Client) Add(pref, guest int) (host int, bumped, pending bool, err error) {
-	resp, err := c.request(Request{Op: OpAdd, Host: pref, Guest: guest})
+// ErrPortBusy is Add's error, with pending true, for an exact forward whose
+// host port is taken: the daemon recorded it, and binds it once it frees.
+var ErrPortBusy = errPortBusy
+
+// Add brings up a forward, conf-owned, returning the actual host port
+// (after any bump). exact never bumps: a taken port leaves the forward
+// pending and returns ErrPortBusy. pending alone reports that the daemon is
+// reconnecting and has only recorded the forward; it comes up, at host if
+// still free, once the transport is back.
+func (c *Client) Add(pref, guest int, exact bool) (host int, bumped, pending bool, err error) {
+	resp, err := c.request(Request{Op: OpAdd, Host: pref, Guest: guest, Exact: exact})
 	if err != nil {
 		return 0, false, false, err
 	}
 	if !resp.OK {
 		return 0, false, false, errors.New(resp.Err)
+	}
+	if resp.Busy {
+		return resp.Host, false, true, fmt.Errorf("localhost:%d is in use: %w", resp.Host, ErrPortBusy)
 	}
 	return resp.Host, resp.Bumped, resp.Pending, nil
 }

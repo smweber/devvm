@@ -222,8 +222,9 @@ contrib/macos/      Swift menu bar app: a thin shell over the CLI (floating drop
   flags. There is no upgrade code for older layouts (simplify.md step 16):
   laptop and hubs update together, and no host still has them.
 - **Saved forwards are host state** (config.md §5): `<State>/ports/NAME`, one
-  mapping per line in `ports add` syntax (`GUEST` or `HOST:GUEST`; `#` and
-  blank lines skipped), `HUB@NAME` for a hub machine, 0600 in a 0700 dir,
+  mapping per line in `ports add` syntax (`GUEST` or `HOST:GUEST`, then
+  `exact` for `ports add --exact`; any other word is a bad line, skipped
+  like one; `#` and blank lines skipped), `HUB@NAME` for a hub machine, 0600 in a 0700 dir,
   written atomically; an emptied list removes the file; every
   read-modify-write (and `delete`'s/`config rm`'s removal) holds
   `config.LockPorts` (`ports/.NAME.lock`, never unlinked). Never in
@@ -238,7 +239,15 @@ contrib/macos/      Swift menu bar app: a thin shell over the CLI (floating drop
   never reads ports from config either; it reads its devvm.toml entry once,
   at start (its record, and `connect_timeout` for its waits). **`ports add`
   is the only way to save a forward** (no template `ports`, no `--port`, no
-  `--ephemeral`), `ports rm` drops a line. `create` clears a leftover file
+  `--ephemeral`), `ports rm` drops a line (by its mapping alone). Re-adding
+  a mapping with or without `--exact` rewrites its line in place. **Exact**
+  is the daemon's bridge-callback mode on a conf owner (`Request.Exact`,
+  one-shot adds only): never bumped, and a taken port leaves the forward
+  pending and exact (reply `Busy`, `session.ErrPortBusy`; the CLI says so in
+  one line, exit 0) for the retry ticker, where a busy bridge callback is
+  refused. On `HUB/NAME` only the laptop's port is exact (its busy probe
+  runs before the hub is asked); the relay's add stays plain, so nothing
+  new crosses to a hub. `create` clears a leftover file
   for the name once its VM exists (`clearLeftoverPorts`: a box removed
   outside this host leaves its file, and the first attach would raise a
   predecessor's forwards); the laptop does the same for `HUB@NAME` after a

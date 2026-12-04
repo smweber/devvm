@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -36,7 +37,7 @@ func TestClientDaemonRoundTrip(t *testing.T) {
 	}
 
 	pref := freePort(t)
-	host, bumped, _, err := cl.Add(pref, guest)
+	host, bumped, _, err := cl.Add(pref, guest, false)
 	if err != nil {
 		t.Fatalf("Add: %v", err)
 	}
@@ -64,6 +65,21 @@ func TestClientDaemonRoundTrip(t *testing.T) {
 	}
 	if fwds, _ := cl.List(); len(fwds) != 0 {
 		t.Fatalf("after Remove List = %v", fwds)
+	}
+
+	// Exact on a taken port: recorded pending at that port, ErrPortBusy.
+	occ, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occ.Close()
+	busyPort := occ.Addr().(*net.TCPAddr).Port
+	host, bumped, pending, err := cl.Add(busyPort, guest, true)
+	if !errors.Is(err, ErrPortBusy) || !pending || bumped || host != busyPort {
+		t.Fatalf("exact Add on a taken port = %d %v %v %v, want %d pending ErrPortBusy", host, bumped, pending, err, busyPort)
+	}
+	if fwds, _ := cl.List(); len(fwds) != 1 || !fwds[0].Exact || !fwds[0].Pending {
+		t.Fatalf("after a busy exact Add List = %v", fwds)
 	}
 }
 

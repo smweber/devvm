@@ -386,6 +386,40 @@ func TestHubForwardAddRemove(t *testing.T) {
 	}
 }
 
+// An exact forward on a hub machine is exact on the laptop alone: a taken
+// laptop port leaves it pending without asking the hub anything, and once
+// it frees the ticker binds it there through a plain (never exact) add on
+// the hub, so nothing new crosses the relay.
+func TestHubExactForwardIsLaptopOnly(t *testing.T) {
+	_, guest := echoServer(t)
+	h := newHubRig(t)
+	l := newLaptopRig(t, h, false)
+	pref := farPort(t) // never where the hub's own bump lands (farPort)
+	occ, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", pref))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := l.d.dispatch(Request{Op: OpAdd, Host: pref, Guest: guest, Exact: true})
+	if !r.OK || !r.Pending || !r.Busy || r.Host != pref {
+		occ.Close()
+		t.Fatalf("exact add on a taken laptop port = %+v", r)
+	}
+	if _, ok := h.forward(guest); ok {
+		occ.Close()
+		t.Fatal("the hub was asked for a forward whose laptop port is taken")
+	}
+	occ.Close()
+	l.d.retryPending()
+	fs := l.d.list()
+	if len(fs) != 1 || fs[0].Pending || !fs[0].Exact || fs[0].Host != pref {
+		t.Fatalf("laptop forward after the port freed = %+v, want exact on %d", fs, pref)
+	}
+	echoOK(t, pref)
+	if f, ok := h.forward(guest); !ok || f.Exact || l.local.lastHubPort() != f.Host {
+		t.Errorf("hub forward = %+v (ok=%v), want a plain one the -L targets", f, ok)
+	}
+}
+
 // Killing the __session end drops every forward it owned on the hub, and
 // the laptop's transport reports dead.
 func TestHubSessionKillDropsItsForwards(t *testing.T) {

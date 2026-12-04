@@ -79,6 +79,88 @@ func TestPortsVerbsUseStateFile(t *testing.T) {
 	}
 }
 
+// `ports add --exact` saves `HOST:GUEST exact` and sends Exact; a busy
+// port is one line saying the forward stays pending there, not an error.
+// Re-adding the mapping with or without --exact rewrites its line in
+// place; `ports list` shows it as stored, `ports up` and `update`'s check
+// read it, and `ports rm` takes the bare mapping.
+func TestPortsAddExact(t *testing.T) {
+	a := &App{Paths: testPaths(shortTempDir(t))}
+	m := config.NewRemote("box", "dev@example")
+	if err := writeEntry(a.Paths, m); err != nil {
+		t.Fatal(err)
+	}
+	od := serveOwnerDaemon(t, a.Paths, "box", map[string]session.Response{
+		session.OpAdd:  {OK: true, Host: 17297, Pending: true, Busy: true},
+		session.OpList: {OK: true, State: session.StateUp},
+	}, false)
+	saved := func() []string { s, _ := config.LoadPorts(a.Paths, "box"); return s }
+
+	if err := runTree(t, a, "ports", "add", "box", "17297:7297", "--exact"); err != nil {
+		t.Fatalf("ports add --exact: %v\n%s", err, a.Stderr)
+	}
+	if adds := od.requests(session.OpAdd); len(adds) != 1 || adds[0].Host != 17297 || adds[0].Guest != 7297 || !adds[0].Exact {
+		t.Errorf("adds = %+v, want 17297:7297 exact", adds)
+	}
+	if out := a.Stdout.(*bytes.Buffer).String(); !strings.Contains(out, "pending (localhost:17297 is in use; exact") {
+		t.Errorf("ports add --exact on a busy port said:\n%s", out)
+	}
+	if got := saved(); !slices.Equal(got, []string{"17297:7297 exact"}) {
+		t.Errorf("saved = %v", got)
+	}
+	if err := runTree(t, a, "ports", "add", "box", "17297:7297"); err != nil {
+		t.Fatal(err)
+	}
+	if got := saved(); !slices.Equal(got, []string{"17297:7297"}) {
+		t.Errorf("saved after a plain re-add = %v, want the line rewritten", got)
+	}
+	if err := runTree(t, a, "ports", "add", "box", "17297:7297", "--exact"); err != nil {
+		t.Fatal(err)
+	}
+	if got := saved(); !slices.Equal(got, []string{"17297:7297 exact"}) {
+		t.Errorf("saved after an exact re-add = %v", got)
+	}
+
+	if err := runTree(t, a, "ports", "list", "box"); err != nil {
+		t.Fatal(err)
+	}
+	if out := a.Stdout.(*bytes.Buffer).String(); !strings.HasPrefix(out, "configured:\n  17297:7297 exact\n") {
+		t.Errorf("ports list =\n%s", out)
+	}
+	if !anyConfiguredForward(a.Paths, "box", []session.Forward{{Host: 17297, Guest: 7297, Owners: []string{session.OwnerConf}}}) {
+		t.Error("update's check does not see an exact line")
+	}
+
+	before := len(od.requests(session.OpAdd))
+	if err := runTree(t, a, "ports", "up", "box"); err != nil {
+		t.Fatal(err)
+	}
+	if adds := od.requests(session.OpAdd)[before:]; len(adds) != 1 || !adds[0].Exact || adds[0].Guest != 7297 {
+		t.Errorf("ports up adds = %+v, want 7297 exact", adds)
+	}
+	if out := a.Stderr.(*bytes.Buffer).String(); out != "" {
+		t.Errorf("ports up stderr = %q", out)
+	}
+
+	if err := runTree(t, a, "ports", "rm", "box", "17297:7297"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(a.Paths.PortsPath("box")); !os.IsNotExist(err) {
+		t.Errorf("ports rm of the exact line left the file: %v", err)
+	}
+
+	// A line with any other word is skipped like any bad line.
+	if err := config.SavePorts(a.Paths, "box", []string{"3000 bogus"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTree(t, a, "ports", "up", "box"); err != nil {
+		t.Fatal(err)
+	}
+	if out := a.Stderr.(*bytes.Buffer).String(); !strings.Contains(out, `skipping "3000 bogus"`) {
+		t.Errorf("ports up of a bad line said %q", out)
+	}
+}
+
 // Adding a hub keeps the saved forwards already there for its machines:
 // they are this host's state (a hub removed with `config rm` leaves none).
 // Nothing is dialed.

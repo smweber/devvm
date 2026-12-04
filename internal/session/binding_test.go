@@ -257,6 +257,49 @@ func TestTickerRetriesBumpablePending(t *testing.T) {
 	waitDone(t, done, "stop")
 }
 
+// A saved exact forward (`ports add --exact`, a one-shot add) on a taken
+// port is not bumped: it stays pending and exact, conf-owned, the reply
+// says Busy, and the ticker binds it on that port once it frees. A bridge
+// callback's busy exact add is refused instead (TestBridgeRedirectExactTTL's
+// neighbours); this is the conf owner only.
+func TestExactConfAddBusyStaysPending(t *testing.T) {
+	_, guest := echoServer(t)
+	d := newTestDaemon(t)
+	occ, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pref := occ.Addr().(*net.TCPAddr).Port
+	r := d.dispatch(Request{Op: OpAdd, Host: pref, Guest: guest, Exact: true})
+	if !r.OK || !r.Pending || !r.Busy || r.Bumped || r.Host != pref {
+		occ.Close()
+		t.Fatalf("exact add on a taken port = %+v, want ok, pending, busy on %d", r, pref)
+	}
+	fs := d.list()
+	if len(fs) != 1 || !fs[0].Pending || !fs[0].Exact || fs[0].Host != pref || fmt.Sprint(fs[0].Owners) != "[conf]" {
+		occ.Close()
+		t.Fatalf("forward = %+v, want pending, exact, conf on %d", fs, pref)
+	}
+	// Still taken: the ticker leaves it pending, never bumped.
+	d.retryPending()
+	if fs := d.list(); len(fs) != 1 || !fs[0].Pending || fs[0].Host != pref {
+		occ.Close()
+		t.Fatalf("after a retry on a taken port: %+v", fs)
+	}
+	occ.Close()
+	d.retryPending()
+	if fs := d.list(); len(fs) != 1 || fs[0].Pending || fs[0].Host != pref || !portOpen(pref) {
+		t.Fatalf("after the port freed: %+v, want bound on %d", fs, pref)
+	}
+	// A plain add of the same guest port reuses it; exact stays.
+	if r := d.dispatch(Request{Op: OpAdd, Host: pref, Guest: guest}); !r.OK || r.Host != pref || r.Busy {
+		t.Fatalf("plain re-add = %+v", r)
+	}
+	if fs := d.list(); len(fs) != 1 || !fs[0].Exact {
+		t.Fatalf("exact lost on a plain re-add: %+v", fs)
+	}
+}
+
 // Review 5: the transport dying mid-bind leaves the forward pending (restore
 // or the ticker binds it), and add says pending rather than failing.
 func TestAddTransportDiesMidBindIsPending(t *testing.T) {
@@ -291,6 +334,46 @@ func TestAddTransportDiesMidBindIsPending(t *testing.T) {
 	d.retryPending()
 	if fs := d.list(); len(fs) != 1 || fs[0].Pending || !portOpen(pref) {
 		t.Fatalf("after retry: %+v", fs)
+	}
+}
+
+// A saved exact add cut off by a transport death stays exact, whether its
+// bind failed with the transport or succeeded on the one just replaced
+// (adopt refuses it): restore or the ticker must not bump it off its port
+// if that port is taken by then.
+func TestExactAddTransportDiesMidBindStaysExact(t *testing.T) {
+	for _, bindFails := range []bool{true, false} {
+		_, guest := echoServer(t)
+		g := newGateTransport()
+		d := newTestDaemon(t)
+		d.tr = g
+		pref := freePort(t)
+		res := addAsync(d, pref, guest, true, confOwner)
+		<-g.entered
+		d.mu.Lock() // what onDead does, minus the closes
+		d.setStateLocked(StateReconnecting)
+		d.tr = nil
+		d.mu.Unlock()
+		g.mu.Lock()
+		g.fail = bindFails
+		g.mu.Unlock()
+		close(g.gate)
+		if r := recv(t, res); r.err != nil || !r.pending || r.host != pref {
+			t.Fatalf("bindFails=%v: exact add cut off by a transport death = %+v, want pending on %d", bindFails, r, pref)
+		}
+		occ, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", pref))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !d.restore(newFakeTransport()) {
+			occ.Close()
+			t.Fatal("restore failed")
+		}
+		fs := d.list()
+		occ.Close()
+		if len(fs) != 1 || !fs[0].Pending || !fs[0].Exact || fs[0].Host != pref {
+			t.Fatalf("bindFails=%v: after restore with %d taken: %+v, want pending and exact on it", bindFails, pref, fs)
+		}
 	}
 }
 

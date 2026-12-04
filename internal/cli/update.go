@@ -357,7 +357,7 @@ func anyConfiguredForward(paths config.Paths, name string, fwds []session.Forwar
 	}
 	configured := map[int]bool{}
 	for _, mapping := range saved {
-		if _, guest, err := parseMapping(mapping); err == nil {
+		if _, guest, _, err := parseSaved(mapping); err == nil {
 			configured[guest] = true
 		}
 	}

@@ -1146,7 +1146,9 @@ func (d *daemon) shutdown() error {
 // owner to the existing forward and returns its host port, unless the
 // request is exact and that host port differs, which is refused like any
 // busy exact bind. An exact request makes the forward exact from then on,
-// once a bind has honoured it.
+// once a bind has honoured it, or at once for a conf owner whose port is
+// taken (that forward stays pending, and the error comes back with pending
+// set) or whose bind a transport death cut off (bindSlot).
 //
 // A slot another bind is working on is never answered from: the answer
 // would be a port that bind may not get (it can fail, or bump). The add
@@ -1267,11 +1269,31 @@ func (d *daemon) bindSlot(tr transport, f *fwd, own owner, added bool, target in
 			// transportDead covers the window before loop() has seen the
 			// death: a hub transport fails an add the moment its __session
 			// goes, or when the hub answers `pending` (hub.md §7), and marks
-			// itself dead in the same breath.
+			// itself dead in the same breath. A saved exact add stays exact
+			// (as below), or restore would bump it off its port.
+			if exact && own.kind == OwnerConf {
+				f.exact = true
+			}
 			host := f.host
 			d.mu.Unlock()
 			config.TouchChanged(d.paths)
 			return host, false, true, nil
+		}
+		if d.forwards[f.guest] == f && f.closer == nil && exact && own.kind == OwnerConf && errors.Is(err, errPortBusy) {
+			// A saved exact forward (`ports add --exact`) whose port is
+			// taken stays pending, exact, as restore leaves one, and the
+			// ticker binds it once the port frees: its line in the ports
+			// file still asks for that port, so dropping it would leave the
+			// next `ports up` as its only retry. The error goes back with
+			// pending set, so the client can say why (dispatch). A bridge
+			// callback (ttl) is refused instead: its login cannot wait.
+			f.exact = true
+			f.noteBindErr(err) // logged here once, not again per tick
+			host := f.host
+			d.mu.Unlock()
+			d.logf("%s: forward for guest %d pending: %v", d.name, f.guest, err)
+			config.TouchChanged(d.paths)
+			return host, false, true, err
 		}
 		// An add that never bound isn't remembered: only its own owner goes
 		// (and the forward with it if nobody else holds it). An owner that
@@ -1297,6 +1319,9 @@ func (d *daemon) bindSlot(tr transport, f *fwd, own owner, added bool, target in
 		var p bool
 		if ok {
 			h, p = cur.host, cur.closer == nil
+			if p && exact && own.kind == OwnerConf {
+				cur.exact = true // a saved exact add stays exact (the death above)
+			}
 		}
 		d.mu.Unlock()
 		if ok {
@@ -1587,7 +1612,12 @@ func (d *daemon) handleConn(conn net.Conn) {
 func (d *daemon) dispatch(req Request) Response {
 	switch req.Op {
 	case OpAdd:
-		host, bumped, pending, err := d.add(req.Host, req.Guest, false, confOwner)
+		host, bumped, pending, err := d.add(req.Host, req.Guest, req.Exact, confOwner)
+		if err != nil && pending && errors.Is(err, errPortBusy) {
+			// An exact forward kept pending on its taken port (bindSlot):
+			// recorded, so OK, with the reason.
+			return Response{OK: true, Host: host, Pending: true, Busy: true}
+		}
 		if err != nil {
 			return Response{Err: err.Error()}
 		}
