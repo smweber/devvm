@@ -9,6 +9,7 @@ import (
 
 	"github.com/smweber/devvm/internal/backend"
 	"github.com/smweber/devvm/internal/config"
+	"github.com/smweber/devvm/internal/rex"
 )
 
 // gatherCreateSpec with Yes=true forces the non-interactive path regardless of
@@ -29,6 +30,13 @@ func newTestApp(t *testing.T) *App {
 		return nil, errors.New("no host gh in tests")
 	}
 	t.Cleanup(func() { hostGH = orig })
+	// Nor this host's Rex hosts: rex's tests fake them (fakeRex).
+	origRex := rex.Command
+	rex.Command = func(_ context.Context, args ...string) ([]byte, error) {
+		t.Errorf("this host's rex was run with %q", args)
+		return nil, errors.New("no host rex in tests")
+	}
+	t.Cleanup(func() { rex.Command = origRex })
 	return &App{Paths: testPaths(shortTempDir(t))}
 }
 

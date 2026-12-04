@@ -220,11 +220,17 @@ func (a *App) runCreateProvider(s createSpec, f *config.File) error {
 		var si *setupIncomplete
 		if errors.As(err, &si) {
 			// Every step ran: created, with a problem, not "setup failed".
+			if t.Rex {
+				a.registerRex(m, b)
+			}
 			a.printCreateNext(s.Name, pn)
 			return fmt.Errorf("'%s' was created (server %d at %s; it bills); %w", s.Name, srv.ID, srv.Address, err)
 		}
 		return fmt.Errorf("'%s' was created (server %d at %s; it bills) but setup failed: %w; %s",
 			s.Name, srv.ID, srv.Address, err, next)
+	}
+	if t.Rex {
+		a.registerRex(m, b)
 	}
 	a.printCreateNext(s.Name, pn)
 	return nil

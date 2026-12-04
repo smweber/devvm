@@ -50,6 +50,7 @@ type TemplateSpec struct {
 	Harden               *bool     `toml:"harden"`
 	Fail2ban             *bool     `toml:"fail2ban"`
 	ShareAuth            *[]string `toml:"share_auth"` // tools whose host login setup copies in
+	Rex                  *bool     `toml:"rex"`        // install and start the Rex server, register the box (internal/rex)
 	// Provider placement (providers.md §1): create-time only, provider
 	// boxes only, over the `[providers.*]` table (Template.Placement).
 	ServerType *string `toml:"server_type"`
@@ -80,6 +81,10 @@ type Template struct {
 	Harden    bool
 	Fail2ban  bool
 	ShareAuth []string
+	// Rex: setup installs and starts the Rex server in the box, and the
+	// host create/setup ran on registers it (internal/rex). Off unless a
+	// layer says `rex = true`.
+	Rex bool
 	// The provider fields as the template layers set them, "" (nil) when
 	// none did: the provider table and the built-ins go under them in
 	// Placement, which needs to know the table, so they are not filled here.
@@ -131,6 +136,9 @@ func (s TemplateSpec) Under(lower TemplateSpec) TemplateSpec {
 	if out.ShareAuth == nil {
 		out.ShareAuth = lower.ShareAuth
 	}
+	if out.Rex == nil {
+		out.Rex = lower.Rex
+	}
 	if blank(out.ServerType) {
 		out.ServerType = lower.ServerType
 	}
@@ -170,6 +178,9 @@ func (s TemplateSpec) Resolve(name string) Template {
 		t.Fail2ban = *s.Fail2ban
 	}
 	t.ShareAuth = deref(s.ShareAuth)
+	if s.Rex != nil {
+		t.Rex = *s.Rex
+	}
 	trim := func(p *string) string {
 		if p == nil {
 			return ""

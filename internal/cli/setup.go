@@ -28,7 +28,7 @@ import (
 // devvm=true label), never an entry. It replaced
 // `bootstrap`, whose name also meant the user's own hook script. Its order
 // is fixed: ensure user → prereqs → agent + shim (+ profile.d) → keys →
-// harden → share auth → hook → repos. The user comes first because
+// harden → share auth → rex → hook → repos. The user comes first because
 // everything after it runs as that user or through its sudo; harden
 // comes after keys because it refuses on an empty authorized_keys, and
 // both come before the hook and the repos, so neither user code nor the
@@ -49,6 +49,9 @@ type tmplFlags struct {
 	// HookScript is a file: hook's script, base64: hidden, and only how a
 	// laptop sends the script it read to a hub (the path is the laptop's).
 	HookScript string
+	// Rex is the template's rex, a hidden flag only: how a laptop-resolved
+	// template carries it to a hub. A flag can only turn it on.
+	Rex bool
 	// Inline: these flags are the whole template. The hub's own
 	// [templates.*] are not consulted; unset fields take the built-ins.
 	Inline bool
@@ -63,11 +66,12 @@ const (
 	flagDisk       = "disk"
 	flagRepo       = "repo"
 	flagShareAuth  = "share-auth"
+	flagRex        = "rex"
 	flagInline     = "inline-template"
 	flagTemplate   = "template"
 )
 
-var templateFlagNames = []string{flagHook, flagHookScript, flagMemory, flagDisk, flagRepo, flagShareAuth, flagInline}
+var templateFlagNames = []string{flagHook, flagHookScript, flagMemory, flagDisk, flagRepo, flagShareAuth, flagRex, flagInline}
 
 // addTemplateFlags registers the template flags on fs, hidden except the
 // names in visible (create shows --memory/--disk/--hook). memory and disk
@@ -79,6 +83,7 @@ func addTemplateFlags(fs *pflag.FlagSet, v *tmplFlags, visible ...string) {
 	fs.IntVarP(&v.Disk, flagDisk, "d", 0, "smol: VM disk in GiB (template disk; default 50)")
 	fs.StringArrayVar(&v.Repos, flagRepo, nil, "repo to clone into ~/src (repeatable; template repos)")
 	fs.StringArrayVar(&v.ShareAuth, flagShareAuth, nil, "tool whose host login setup copies into the box (repeatable; template share_auth)")
+	fs.BoolVar(&v.Rex, flagRex, false, "install and start the Rex server in the box (template rex)")
 	fs.BoolVar(&v.Inline, flagInline, false, "the template flags are the whole template (sent by a laptop to its hub)")
 	for _, n := range templateFlagNames {
 		if !slices.Contains(visible, n) {
@@ -110,6 +115,10 @@ func (v tmplFlags) layer() config.TemplateSpec {
 	if v.ShareAuth != nil {
 		sa := slices.Clone(v.ShareAuth)
 		s.ShareAuth = &sa
+	}
+	if v.Rex {
+		r := true
+		s.Rex = &r
 	}
 	return s
 }
@@ -228,13 +237,14 @@ func (a *App) setupCmd() *cobra.Command {
 	var o setupOpts
 	c := &cobra.Command{
 		Use:   "setup NAME",
-		Short: "Shape a box: user, prereqs, agent, keys, hardening, logins, hook, repos",
+		Short: "Shape a box: user, prereqs, agent, keys, hardening, logins, rex, hook, repos",
 		Long: "Shape a box from a template ([templates.*] in devvm.toml; default without\n" +
 			"--template). The one place devvm changes a box's contents, in a fixed order:\n" +
 			"user, prereqs (incl. tmux, gh, mosh), agent + BROWSER shim, keys and\n" +
 			"hardening (a provider server), this host's logins (the template's\n" +
-			"share_auth), the template's hook, repos (cloned into ~/src). Safe to\n" +
-			"re-run. Forwards are saved with 'devvm ports add', not here.\n\n" +
+			"share_auth), the Rex server (the template's rex), the template's hook,\n" +
+			"repos (cloned into ~/src). Safe to re-run. Forwards are saved with 'devvm\n" +
+			"ports add', not here; only rex saves one, for its server, on this host.\n\n" +
 			"Only a smol VM or a provider server devvm made is shaped; an entry in\n" +
 			"devvm.toml (a remote box, a hub) never is. A server that answers only as\n" +
 			"root gets its user created first.\n" +
@@ -284,7 +294,12 @@ func (a *App) runSetup(name string, o setupOpts) error {
 	}
 	ctx, stop := interruptContext()
 	defer stop()
-	return a.shape(ctx, m, b, t)
+	err = a.shape(ctx, m, b, t)
+	var si *setupIncomplete
+	if t.Rex && (err == nil || errors.As(err, &si)) {
+		a.registerRex(m, b) // every step ran: a failed clone is no reason to skip it
+	}
+	return err
 }
 
 // browserStep is the agent + shim (+ profile.d) step, a var so a test can
@@ -346,11 +361,17 @@ func (a *App) shape(ctx context.Context, m *config.Machine, b backend.Backend, t
 	// hardening; before the hook, so the hook has the login. A warning at
 	// worst, never a failed setup.
 	a.shareAuth(ctx, m, b, t.ShareAuth)
-	// 7. The user's hook.
+	// 7. Rex: devvm's own install, so before the user's code, like the
+	// steps above; after share auth, which it does not need. A warning at
+	// worst, never a failed setup.
+	if t.Rex {
+		a.rexStep(ctx, m, b)
+	}
+	// 8. The user's hook.
 	if err := bootstrap.RunHook(ctx, b, t.Hook, t.HookScript); err != nil {
 		return err
 	}
-	// 8. Repos: cloneRepos skips a checkout that exists, so a re-run is
+	// 9. Repos: cloneRepos skips a checkout that exists, so a re-run is
 	// idempotent. A failed clone does not end setup: every repo is tried,
 	// and setup reports the failures last (setupIncomplete).
 	// An interrupt during the clones is an interrupt, never "finished".
@@ -677,7 +698,7 @@ func (a *App) seedAuthorizedKeys(b backend.Backend, githubUsers, files []string)
 // templateArgv renders a resolved template as the explicit flag set the
 // laptop sends with a proxied create/setup --template (config.md §7):
 // every field a hub's smol VM takes (hook, memory, disk, repos,
-// share_auth), so nothing on the hub fills a gap. Keys, harden and
+// share_auth, rex), so nothing on the hub fills a gap. Keys, harden and
 // fail2ban are a provider server's, and a hub machine is never one.
 // share_auth's tools are the hub's own logins (share-auth.md §5): only the
 // list crosses, never a token.
@@ -694,6 +715,9 @@ func templateArgv(t config.Template) []string {
 	}
 	for _, s := range t.ShareAuth {
 		out = append(out, "--"+flagShareAuth+"="+s)
+	}
+	if t.Rex {
+		out = append(out, "--"+flagRex)
 	}
 	if hookIsFile(t) {
 		out = append(out, "--"+flagHookScript+"="+base64.StdEncoding.EncodeToString(t.HookScript))

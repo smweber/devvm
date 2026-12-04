@@ -68,6 +68,13 @@ share_auth = ["github"]          # copy this machine's gh login in
 - **`share_auth = ["github"]`** copies the token from `gh auth token` into
   the box, so `owner/repo` clones work unattended. It carries your login's
   full scopes; leave it out to log in inside the box instead.
+- **`rex = true`** sets the box up for Rex,
+  a terminal whose server keeps your sessions in the box: setup installs and
+  starts the server, devvm starts it again whenever it connects, and
+  `create`/`setup` save a forward to it (`ports list`) and add the box to
+  Rex's hosts under its name (`rex hosts`; `HUB@NAME` for a hub's VM; without the `rex` command they
+  print the address to add by hand). `delete` removes that host again.
+  `attach` and its tmux session are unchanged.
 
 `devvm setup NAME` re-runs the shaping on an existing box. `--template T`
 picks another `[templates.T]`; unset fields fall back to `default`.

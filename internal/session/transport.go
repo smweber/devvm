@@ -10,11 +10,13 @@ import (
 	"os"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/hashicorp/yamux"
 	"github.com/smweber/devvm/internal/agentrpc"
 	"github.com/smweber/devvm/internal/backend"
 	"github.com/smweber/devvm/internal/config"
+	"github.com/smweber/devvm/internal/rex"
 )
 
 // errPortBusy signals that a host port could not be bound, so the allocator
@@ -111,7 +113,13 @@ func newTransport(ctx context.Context, m *config.Machine, b backend.Backend) (tr
 		if !ok {
 			return nil, fmt.Errorf("%s: hub backend does not expose a session", m.Name)
 		}
-		return newHubTransport(m.Name, hs.SSHConn(), hs.SessionArgv())
+		// Never the bare return: a nil *hubTransport in the interface is not
+		// nil to the caller, which would Close it (a panic in the daemon).
+		t, err := newHubTransport(m.Name, hs.SSHConn(), hs.SessionArgv())
+		if err != nil {
+			return nil, err
+		}
+		return t, nil
 	case m.IsRemote():
 		conn, ok := b.(backend.SSHConnector)
 		if !ok {
@@ -123,14 +131,68 @@ func newTransport(ctx context.Context, m *config.Machine, b backend.Backend) (tr
 			return nil, err
 		}
 		// The agent exec rides the daemon's own master (sc.ControlPath), and
-		// so do agentbin's probes and install before it.
+		// so do agentbin's probes and install before it, and the Rex start.
 		if mb, ok := b.(backend.MasterBinder); ok {
-			t.startAgent(ctx, m.Name, sshAgentHooks(m, mb.OnMaster(sc.ControlPath)))
+			ob := mb.OnMaster(sc.ControlPath)
+			t.startAgent(ctx, m.Name, sshAgentHooks(m, ob))
+			rexOnDial(ctx, m, ob)
 		}
 		return t, nil
 	default:
-		return newSmolTransport(ctx, m, b)
+		t, err := newSmolTransport(ctx, m, b)
+		if err != nil {
+			return nil, err
+		}
+		rexOnDial(ctx, m, b)
+		return t, nil
 	}
+}
+
+// rexStart is rex.Start, a var so a test sees the dial's exec without a box.
+var rexStart = rex.Start
+
+// rexStartTimeout bounds the dial's Rex start: a wedged exec must not live
+// on behind the transport.
+const rexStartTimeout = 30 * time.Second
+
+// rexLast is each machine's last Rex start failure ("" after a success),
+// so a box whose start keeps failing is logged once per change, not on
+// every reconnect.
+var rexLast = struct {
+	sync.Mutex
+	msg map[string]string
+}{msg: map[string]string{}}
+
+// rexOnDial starts the box's Rex server, if it has one, on every dial
+// (first and reconnect): a smol VM has no init to start it at boot, and a
+// server that died comes back with the forwards. Only on a box devvm made
+// (Managed: a smol VM, a provider server), never on an entry, which devvm
+// only connects to; a hub machine's is its hub daemon's dial. Keyed on
+// what is in the box (rex.StartScript is a no-op without rex), not on a
+// record: devvm stores nothing about how a box was shaped.
+//
+// One one-shot exec, in the background so the forwards never wait for it;
+// it never touches the transport (whose agent exec stays the only
+// persistent one), and a failure is a log line.
+func rexOnDial(ctx context.Context, m *config.Machine, b backend.Backend) {
+	if !m.Managed() {
+		return
+	}
+	go func() {
+		cctx, cancel := context.WithTimeout(ctx, rexStartTimeout)
+		defer cancel()
+		msg := ""
+		if err := rexStart(cctx, b); err != nil {
+			msg = err.Error()
+		}
+		rexLast.Lock()
+		changed := rexLast.msg[m.Name] != msg
+		rexLast.msg[m.Name] = msg
+		rexLast.Unlock()
+		if changed && msg != "" {
+			transportLogf("%s: rex: starting the Rex server failed: %s", m.Name, msg)
+		}
+	}()
 }
 
 // transportLogf is where transports report what they tolerate (a failed

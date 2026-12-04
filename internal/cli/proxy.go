@@ -143,7 +143,7 @@ func (a *App) proxy(cmd *cobra.Command, args []string) error {
 	switch key := strings.Join(leaf, " "); {
 	case key == "create" || key == "setup":
 		create := key == "create"
-		argv, err := a.proxyShaping(cmd, args, m, create)
+		argv, withRex, err := a.proxyShaping(cmd, args, m, create)
 		if err != nil {
 			return err
 		}
@@ -156,6 +156,14 @@ func (a *App) proxy(cmd *cobra.Command, args []string) error {
 		// stay.
 		if create && (err == nil || strings.Contains(out, wasCreated(m.HubMachineName()))) {
 			a.clearLeftoverPorts(m.Name)
+		}
+		// Rex's forward and host are this host's (HUB@NAME, the HUB/NAME
+		// label), registered once the hub ran every step; the hub's own
+		// side never registers (noSubscribe).
+		if withRex && proxiedSetupRan(err) {
+			if _, b, rerr := a.resolveForwards(m.Name); rerr == nil {
+				a.registerRex(m, b)
+			}
 		}
 		return err
 	case key == "keys add":
@@ -199,19 +207,33 @@ func (a *App) proxy(cmd *cobra.Command, args []string) error {
 //
 // With --template T (other than default, which is the same as no flag),
 // the template is resolved here, from this host's devvm.toml, and sent as
-// --inline-template plus hook, memory, disk, repos and share_auth
+// --inline-template plus hook, memory, disk, repos, share_auth and rex
 // (templateArgv), so the hub's own file never matters. HUB/NAME is only
 // ever a hub's smol VM: a template's keys, harden and fail2ban are a
 // provider server's and never cross. Without a template the leaf goes
 // across as typed and the hub resolves its own default; a typed --hook
 // file:… alone still names a script on this host, so its content goes
 // along (--hook-script).
-func (a *App) proxyShaping(cmd *cobra.Command, args []string, m *config.Machine, create bool) ([]string, error) {
+//
+// rex is the one field this host decides either way, since registering the
+// box with Rex is this host's: withRex is this host's resolved template's
+// rex (its [templates.default]'s without a template), and when it is on
+// --rex goes across, so the hub installs what this host registers.
+func (a *App) proxyShaping(cmd *cobra.Command, args []string, m *config.Machine, create bool) (argv []string, withRex bool, err error) {
 	fs := cmd.Flags()
 	name, _ := fs.GetString(flagTemplate)
 	inline := fs.Changed(flagTemplate) && name != config.DefaultTemplate
 
 	var skip, extra []string
+	if !inline {
+		typed, _ := fs.GetBool(flagRex)
+		if withRex, err = a.defaultTemplateRex(typed); err != nil {
+			return nil, false, err
+		}
+		if withRex && !typed {
+			extra = append(extra, "--"+flagRex)
+		}
+	}
 	if inline {
 		var f tmplFlags
 		f.Hook, _ = fs.GetString(flagHook)
@@ -223,17 +245,19 @@ func (a *App) proxyShaping(cmd *cobra.Command, args []string, m *config.Machine,
 		if fs.Changed(flagShareAuth) {
 			f.ShareAuth, _ = fs.GetStringArray(flagShareAuth)
 		}
+		f.Rex, _ = fs.GetBool(flagRex)
 		t, err := a.resolveTemplate(name, f)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		// Everything the user typed except the template flags, which go
 		// across resolved instead.
 		skip = append([]string{flagTemplate}, templateFlagNames...)
 		if err := hubHookScriptFits(t); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		extra = templateArgv(t)
+		withRex = t.Rex
 	} else if hook, _ := fs.GetString(flagHook); hook != "" {
 		// A typed --hook file:… names a script on this host, like a keys
 		// spec: read here, and its content goes with the flag. (With no
@@ -241,14 +265,14 @@ func (a *App) proxyShaping(cmd *cobra.Command, args []string, m *config.Machine,
 		// file: hook there included.)
 		t := config.Template{Name: "--" + flagHook, Hook: hook}
 		if err := a.loadHookScript(&t, ""); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if hookIsFile(t) {
 			if err := hubHookScriptFits(t); err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			skip = []string{flagHookScript}
-			extra = []string{"--" + flagHookScript + "=" + base64.StdEncoding.EncodeToString(t.HookScript)}
+			extra = append(extra, "--"+flagHookScript+"="+base64.StdEncoding.EncodeToString(t.HookScript))
 		}
 	}
 	// A create with no --backend says smol explicitly: the hub's own
@@ -258,14 +282,26 @@ func (a *App) proxyShaping(cmd *cobra.Command, args []string, m *config.Machine,
 	if create && !fs.Changed("backend") {
 		extra = append(extra, "--backend="+config.BackendSmol)
 	}
-	argv, err := hubArgvSkip(cmd, args, skip)
+	argv, err = hubArgvSkip(cmd, args, skip)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// The leaf and the machine come first; the added flags go after them,
 	// where cobra parses them like any other flag.
 	head := len(strings.Fields(cmd.CommandPath())) // leaf path + machine
-	return append(append(slices.Clone(argv[:head]), extra...), argv[head:]...), nil
+	return append(append(slices.Clone(argv[:head]), extra...), argv[head:]...), withRex, nil
+}
+
+// defaultTemplateRex is rex as this host resolves it for a create/setup
+// with no template: the typed --rex over [templates.default]. Only the
+// layers: the default's hook (a file: one on this host) is the hub's
+// business here, never read.
+func (a *App) defaultTemplateRex(typed bool) (bool, error) {
+	_, def, err := config.TemplateLayers(a.Paths, "")
+	if err != nil {
+		return false, err
+	}
+	return tmplFlags{Rex: typed}.layer().Under(def).Resolve(config.DefaultTemplate).Rex, nil
 }
 
 // hubHookScriptMax caps a file: hook sent to a hub. It crosses as one
@@ -303,9 +339,12 @@ func (a *App) runProxiedShaping(m *config.Machine, p backend.Proxier, argv []str
 			strings.Contains(out, "unknown flag: --"+flagShareAuth) {
 			return out, fmt.Errorf("hub %s runs devvm older than %s; run 'devvm update' there", m.Hub.Name, hubMinVersion)
 		}
-		// file: hooks came after the floor: a hub at it can lack them.
+		// file: hooks and rex came after the floor: a hub at it can lack them.
 		if strings.Contains(out, "unknown flag: --"+flagHookScript) {
 			return out, fmt.Errorf("hub %s runs a devvm without file: hooks; run 'devvm update' there", m.Hub.Name)
+		}
+		if strings.Contains(out, "unknown flag: --"+flagRex) {
+			return out, fmt.Errorf("hub %s runs a devvm without the template's rex; run 'devvm update' there", m.Hub.Name)
 		}
 	}
 	return out, a.exitStatus(m, err)

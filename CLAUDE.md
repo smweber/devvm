@@ -146,6 +146,7 @@ internal/keys/      authorized_keys logic (was awk); pure/text host-side, unit-t
 internal/bootstrap/ the guest steps of `setup`: EnsureUser, prereqs, the template's
                     hook, hardening + browser.go (agent + shim + /etc/profile.d/devvm.sh)
 internal/hostbrowser/ open guest login URLs on the host (sanitized)
+internal/rex/       Rex (a template's rex): guest install/start scripts, host `rex hosts` calls
 internal/reach/     the reach cache (`cache/reach/NAME`) and its probe: a remote row's state
 contrib/fakesmol/   a fake `smolvm` (shell) for a hub with no KVM; live tests only
 contrib/macos/      Swift menu bar app: a thin shell over the CLI (floating drop shelf,
@@ -539,6 +540,42 @@ contrib/macos/      Swift menu bar app: a thin shell over the CLI (floating drop
   callback as an exact `ttl`-owned forward. `DEVVM_NO_SUBSCRIBE` and the
   daemon's `kick` stay for proxied attach/shell. Lost with `auth`: picking
   `codex login --device-auth`, and chaining `gh auth setup-git`.
+- **Rex** (`internal/rex`, `cli/rex.go`): a third-party terminal, a Mac app
+  plus a `rex` server in the box holding the sessions. A template's `rex =
+  true` (built-in off) does three things, for a box devvm made only; attach,
+  tmux, `BROWSER` and the bridge are untouched. **setup**, after share auth:
+  Rex's own installer as root (skipped when `rex` is there), then
+  `rex.StartScript` once as the login user (`rex server start
+  --extra-listen http://127.0.0.1:7297 --allow-anonymous`: detached,
+  outlives the exec, a no-op when one runs); a failure is one warning, never a
+  failed setup. **Every daemon dial** (first and reconnect;
+  `session.rexOnDial`), on a smol VM or a provider server (`Managed()`,
+  never an entry or a hub; a hub machine's is its hub daemon's dial): the
+  start script as one background one-shot exec (the master-bound backend
+  on ssh), since a smol VM has no init to start it at boot. It is keyed on
+  the box (the script exits 0 without `rex`), not on any record: devvm stores
+  nothing about how a box was shaped. A failure is a daemon-log line, once
+  per change; it never touches the transport. **Registration** on the host
+  where create/setup was typed, after a setup that ran every step (exit 0
+  or 3), never under `noSubscribe` (the hub side of a proxy): a saved line
+  for guest 7297 is reused as it is, else the first port from 7300 up that
+  no saved line of any machine names and that binds now is saved as `PORT:7297
+  exact` through `addPort` (`ports add --exact`'s path); then, with `rex` on
+  PATH, `rex hosts add LABEL http://127.0.0.1:PORT` unless Rex has the label
+  (labels ignore case; one warning when that host is elsewhere), and
+  without it one line with the address to add by hand. LABEL is the name,
+  `HUB@NAME` for a hub machine (`rexLabel`: rex reads a `-S` value with a
+  slash as an address). A hub machine: the laptop's resolved template decides (its default
+  too, with no `--template`), sends `--rex` and registers it itself
+  after the proxy returns. **delete** (`forgetHostState`, before the ports
+  file goes; `forgetRex`), and `config rm HUB` for each of its machines
+  (`forgetEntryState`), runs `rex hosts remove` only for a host of that
+  label at exactly that forward's address. Every host-side failure is one
+  warning. `rex.Command` is the one var the tests fake (`newTestApp`
+  refuses a real one). Limits: a server already running without the
+  7297 listener is left alone (the start is a no-op), and a sign-in with a
+  localhost callback (`codex login`) does not complete in a Rex terminal:
+  that is Rex's to fix.
 - **Agent install** (`internal/agentbin`): idempotent by sha256, arch-matched,
   `$HOME`-resolved (never hardcode `/home/dev`). A box devvm made (smol, a
   provider server) gets a root-owned `/usr/local/bin` install; an entry with
@@ -582,7 +619,7 @@ contrib/macos/      Swift menu bar app: a thin shell over the CLI (floating drop
   it. **`setup`** (was `bootstrap`) shapes a box devvm made and is the single
   place devvm touches its contents, in a fixed order: ensure user → prereqs
   (incl. tmux, gh, mosh-server) → agent + shim + profile.d → **keys →
-  harden** (a provider server) → **share auth** → **`hook`** → repos. The
+  harden** (a provider server) → **share auth** → **rex** → **`hook`** → repos. The
   security steps sit before user code and the network, so a failed hook or
   clone never leaves a billing server open. **Share auth**
   (`cli/shareauth.go`, share-auth.md) copies this host's `gh` login into
@@ -629,7 +666,8 @@ contrib/macos/      Swift menu bar app: a thin shell over the CLI (floating drop
   `[]` in a named template turns default's off), `authorized_keys[_github]`
   and `harden`/`fail2ban` (provider servers; `harden`'s built-in is **on**,
   `harden = false` opts out, and `Template.HardenSet` keeps smol's ignored
-  warning to an explicit `harden`; `fail2ban` is off), `server_type`/`location`/
+  warning to an explicit `harden`; `fail2ban` is off), `rex` (every box
+  devvm makes, off: **Rex**, below), `server_type`/`location`/
   `image`/`ipv4` (create-time, provider). No `user` (always `dev`) and no
   `ports` (`ports add`): both are load errors. Fields that don't apply are
   ignored; setup names them in one warning line only when the chosen named
@@ -641,16 +679,17 @@ contrib/macos/      Swift menu bar app: a thin shell over the CLI (floating drop
   template resolved, annotated with where each value came from. Nothing records which template made a box: `setup
   NAME` re-runs whatever `default` says now. The template flags are
   `--hook`/`--memory`/`--disk` (visible on create) and a hidden `--repo`,
-  `--share-auth` and `--hook-script` (Hooks, below); keys, harden and fail2ban have no flag. A proxied
+  `--share-auth`, `--rex` and `--hook-script` (Hooks, below); keys, harden and fail2ban have no flag. A proxied
   `create`/`setup HUB/NAME --template T` resolves T on the laptop and
-  sends what a hub's smol VM takes, hook, memory, disk, repos and
-  share_auth, as those flags plus a hidden `--inline-template`
+  sends what a hub's smol VM takes, hook, memory, disk, repos,
+  share_auth and rex, as those flags plus a hidden `--inline-template`
   (`templateArgv`), so the hub's file never matters;
   a create with no `--backend` also sends `--backend=smol`. Nothing about
   forwards crosses (the laptop clears its own `HUB@NAME` file after a
   create, above). A hub with no `setup`, `--inline-template` or
   `--share-auth` maps to one line naming `devvm update`
-  (`runProxiedShaping`; `--share-auth` ships in the v0.2.0 floor itself).
+  (`runProxiedShaping`; `--share-auth` ships in the v0.2.0 floor itself),
+  and so does one without `--rex` (its own line: it came after the floor).
 - **Hooks** (`bootstrap.ParseSpec`/`RunHook`, `cli.loadHookScript`):
   `url:` is `curl | bash` in the box, `cmd:` a guest path, and **`file:`** a
   script on the host that runs setup, beside devvm.toml unless absolute or

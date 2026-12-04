@@ -136,6 +136,29 @@ share_auth = []
 	}
 }
 
+// rex is off unless a layer turns it on, falls back to default one level,
+// and a named template can turn default's off.
+func TestTemplateRex(t *testing.T) {
+	p := Paths{Config: t.TempDir()}
+	writeFile(t, p, "[templates.default]\nrex = true\n\n[templates.plain]\nrex = false\n\n[templates.api]\n")
+	if (TemplateSpec{}).Resolve(DefaultTemplate).Rex {
+		t.Error("built-in rex = true, want off")
+	}
+	for name, want := range map[string]bool{"": true, "api": true, "plain": false} {
+		named, def, err := TemplateLayers(p, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := named.Under(def).Resolve(name).Rex; got != want {
+			t.Errorf("%q: rex = %v, want %v", name, got, want)
+		}
+	}
+	writeFile(t, p, "[templates.x]\nrex = \"yes\"\n")
+	if _, err := LoadTemplates(p); err == nil {
+		t.Error("rex = \"yes\" accepted")
+	}
+}
+
 // An empty string is unset: it falls through like a missing key.
 func TestTemplateEmptyStringIsUnset(t *testing.T) {
 	p := Paths{Config: t.TempDir()}

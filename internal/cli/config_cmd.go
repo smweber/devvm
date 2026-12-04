@@ -106,6 +106,7 @@ func (a *App) showConfig(f *config.File) {
 		showInt(w, "disk", t.Disk, src(own.Disk != nil, def.Disk != nil), fmt.Sprintf("unset: create uses %d", backend.SmolDefaultDiskGiB))
 		showLine(w, "repos", tomlList(t.Repos), src(own.Repos != nil, def.Repos != nil))
 		showLine(w, "share_auth", tomlList(t.ShareAuth), src(own.ShareAuth != nil, def.ShareAuth != nil))
+		showLine(w, "rex", strconv.FormatBool(t.Rex), src(own.Rex != nil, def.Rex != nil))
 		showLine(w, "authorized_keys_github", tomlList(t.AuthorizedKeysGithub), src(own.AuthorizedKeysGithub != nil, def.AuthorizedKeysGithub != nil))
 		showLine(w, "authorized_keys", tomlList(t.AuthorizedKeys), src(own.AuthorizedKeys != nil, def.AuthorizedKeys != nil))
 		showLine(w, "harden", strconv.FormatBool(t.Harden), src(own.Harden != nil, def.Harden != nil))
@@ -691,13 +692,18 @@ func (a *App) runConfigRm(name string, force bool) error {
 }
 
 // forgetEntryState is forgetHostState for a config entry, carrying on past
-// a failure: saved forwards and reach cache. An entry has no pinned host
-// key (only a box devvm made is pinned: sshFlags).
+// a failure: saved forwards and reach cache, and a hub machine's Rex host
+// (forgetRex: registered here by a create/setup with rex, and its forward
+// goes now, so a later box could take its port). An entry has no pinned
+// host key (only a box devvm made is pinned: sshFlags).
 func (a *App) forgetEntryState(name string) error {
 	var errs []error
 	if unlock, err := config.LockPorts(a.Paths, name); err != nil {
 		errs = append(errs, fmt.Errorf("%s: clear saved forwards: %w", name, err))
 	} else {
+		if _, _, ok, _ := config.SplitHubName(name); ok {
+			a.forgetRex(name) // reads the forwards removed next
+		}
 		if err := config.RemovePorts(a.Paths, name); err != nil {
 			errs = append(errs, fmt.Errorf("%s: clear saved forwards: %w", name, err))
 		}

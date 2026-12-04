@@ -250,7 +250,8 @@ func (a *App) runDelete(name string, yes bool) error {
 
 // forgetHostState removes what this host remembers about a deleted smol VM,
 // provider server or hub machine besides its run files (reapRunFiles): its
-// saved forwards (<State>/ports/NAME), its reach cache
+// saved forwards (<State>/ports/NAME) and the Rex host registered for one
+// (forgetRex), its reach cache
 // (<State>/cache/reach/NAME) and its pinned host key in the isolated
 // known_hosts. It is the one place `delete`
 // clears host state, so a later machine of the same name starts clean
@@ -270,6 +271,7 @@ func (a *App) forgetHostState(name string, m *config.Machine) error {
 		return fmt.Errorf("%s: clear saved forwards: %w", name, err)
 	}
 	defer unlock()
+	a.forgetRex(name) // reads the forwards removed next
 	if err := config.RemovePorts(a.Paths, name); err != nil {
 		return fmt.Errorf("%s: clear saved forwards: %w", name, err)
 	}

@@ -813,7 +813,7 @@ func TestTemplateFlagSurface(t *testing.T) {
 				t.Errorf("%s --%s is still a flag", leaf, n)
 			}
 		}
-		for _, n := range []string{flagHook, flagMemory, flagDisk, flagRepo, flagShareAuth, flagInline} {
+		for _, n := range []string{flagHook, flagMemory, flagDisk, flagRepo, flagShareAuth, flagRex, flagInline} {
 			f := fs.Lookup(n)
 			if f == nil {
 				t.Errorf("%s lacks --%s", leaf, n)
